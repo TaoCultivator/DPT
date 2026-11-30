@@ -210,16 +210,23 @@ foreach ($item in $allPlan) {
 
             try {
                 if ($entry.PSIsContainer) {
+                    # 预清理只读属性，避免 Directory::Delete 因只读文件报 Access Denied
+                    Get-ChildItem -LiteralPath $fullPath -Recurse -Force -ErrorAction SilentlyContinue |
+                        Where-Object { -not $_.PSIsContainer -and $_.IsReadOnly } |
+                        ForEach-Object { $_.IsReadOnly = $false }
                     [System.IO.Directory]::Delete($fullPath, $true)
                 } else {
+                    if ((Get-Item -LiteralPath $fullPath).IsReadOnly) {
+                        (Get-Item -LiteralPath $fullPath).IsReadOnly = $false
+                    }
                     [System.IO.File]::Delete($fullPath)
                 }
+                Write-Host ("  已清理 {0}（{1:N2} MB）" -f $item.Target, ($item.Bytes / 1MB)) -ForegroundColor Green
             }
             catch {
                 Write-Host ("  删除失败 {0}：{1}" -f $entry.Name, $_.Exception.Message) -ForegroundColor Red
             }
         }
-        Write-Host ("  已清理 {0}（{1:N2} MB）" -f $item.Target, ($item.Bytes / 1MB)) -ForegroundColor Green
     }
     catch {
         Write-Host ("  清理 {0} 时出错：{1}" -f $item.Target, $_.Exception.Message) -ForegroundColor Red
