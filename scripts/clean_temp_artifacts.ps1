@@ -140,15 +140,16 @@ foreach ($item in $allPlan) {
         }
         catch { Write-Host '  警告：git worktree list 失败，改用目录启发式保护' -ForegroundColor Yellow }
 
-        Get-ChildItem -LiteralPath $item.Path -Force -ErrorAction SilentlyContinue | ForEach-Object {
-            $entry = $_
+        $entries = @(Get-ChildItem -LiteralPath $item.Path -Force -ErrorAction SilentlyContinue)
+        $itemFailed = $false
+        :entryLoop foreach ($entry in $entries) {
             $fullPath = $entry.FullName
 
             # 保留名单
             foreach ($k in $KeepPattern) {
                 if ($entry.Name -like $k) {
                     Write-Host ("  跳过（保留名单）：{0}" -f $entry.Name) -ForegroundColor DarkGray
-                    return
+                    continue entryLoop
                 }
             }
 
@@ -164,7 +165,7 @@ foreach ($item in $allPlan) {
             }
             if ($isWorktree) {
                 Write-Host ("  ⚠ 跳过 live worktree：{0}" -f $entry.Name) -ForegroundColor Yellow
-                return
+                continue
             }
 
             # 护栏 2：目录或子目录内若含 .git（独立仓库副本或未登记 worktree），先检查 dirty 状态并跳过
@@ -184,7 +185,7 @@ foreach ($item in $allPlan) {
                         $dirtyCount = if ($LASTEXITCODE -eq 0 -and $dirtyCheck) { @($dirtyCheck).Count } else { 0 }
                         Write-Host ("  ⚠ 跳过含 .git 的目录：{0} -> {1}（dirty={2}）" -f $entry.Name, $gm, $dirtyCount) -ForegroundColor Yellow
                     }
-                    return
+                    continue
                 }
 
                 # 护栏 4：重解析点（Junction / SymbolicLink）防穿透拆解
@@ -193,7 +194,7 @@ foreach ($item in $allPlan) {
                 if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
                     [System.IO.Directory]::Delete($fullPath, $false)
                     Write-Host ("  🔗 已安全解绑顶层重解析点：{0}" -f $entry.Name) -ForegroundColor Cyan
-                    return
+                    continue
                 }
                 $nestedReparse = @(Get-ChildItem -LiteralPath $fullPath -Recurse -Force -ErrorAction SilentlyContinue | Where-Object {
                     $_.Attributes -band [IO.FileAttributes]::ReparsePoint
@@ -221,11 +222,16 @@ foreach ($item in $allPlan) {
                     }
                     [System.IO.File]::Delete($fullPath)
                 }
-                Write-Host ("  已清理 {0}（{1:N2} MB）" -f $item.Target, ($item.Bytes / 1MB)) -ForegroundColor Green
             }
             catch {
+                $itemFailed = $true
                 Write-Host ("  删除失败 {0}：{1}" -f $entry.Name, $_.Exception.Message) -ForegroundColor Red
             }
+        }
+        if (-not $itemFailed) {
+            Write-Host ("  已清理 {0}（{1:N2} MB）" -f $item.Target, ($item.Bytes / 1MB)) -ForegroundColor Green
+        } else {
+            Write-Host ("  {0} 部分失败，未完全清理" -f $item.Target) -ForegroundColor Yellow
         }
     }
     catch {
