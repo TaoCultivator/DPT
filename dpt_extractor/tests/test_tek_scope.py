@@ -118,6 +118,7 @@ class TekScopeIOTests(unittest.TestCase):
             _report_tasks={3: object()},
             report_progress=SimpleNamespace(_timer=timer),
             statusBar=lambda: status,
+            stop_api_server=lambda: calls.append("stop:api"),
         )
 
         MainWindow.shutdown_background_work(window)
@@ -129,6 +130,7 @@ class TekScopeIOTests(unittest.TestCase):
             calls,
             [
                 "stop:progress",
+                "stop:api",
                 "clear:load",
                 "clear:scope",
                 "wait:scope:-1",

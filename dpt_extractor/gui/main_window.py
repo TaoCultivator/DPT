@@ -2920,7 +2920,26 @@ class MainWindow(QMainWindow):
     def _merge_recognized_report_conditions(
         self,
         conditions: ReportConditions,
+        *,
+        replace_missing: bool = False,
     ) -> None:
+        """Merge a recognized condition snapshot into the current field edits.
+
+        Two call patterns need opposite behaviour and both are legitimate:
+
+        - ``replace_missing=False`` (default) enriches an active recognition.
+          A field the new snapshot does not carry keeps whatever was already
+          recognized for the same data set, so the Imax detected before the
+          Vce/Cdesat scan is not erased by the later, narrower snapshot.
+        - ``replace_missing=True`` loads a brand-new file. Any parameter the
+          filename does not carry must be explicitly cleared: keeping the
+          previous file's value or the QSettings history would make the
+          report's column C write a condition that was never measured.
+          ``set_numeric_value(None)`` goes through ``clear()``, and the
+          following ``_save_current_report_conditions`` removes the matching
+          QSettings keys so the next ``_switch_report_condition_context``
+          cannot resurrect them.
+        """
         self._switch_report_condition_context()
         mode_key = self._report_condition_mode_key()
         if mode_key == "short" and not isinstance(conditions, ShortReportConditions):
@@ -2931,13 +2950,10 @@ class MainWindow(QMainWindow):
             self._report_condition_specs(mode_key),
             self._report_condition_edits,
         ):
-            # 文件名未携带的参数必须显式清空：None 表示该参数在本份数据中
-            # 无来源，绝不能保留上一份文件的旧值或 QSettings 历史记忆，
-            # 否则报告 C 列会写出凭空捏造的工况。set_numeric_value(None)
-            # 走 clear()，随后的 _save_current_report_conditions 会 remove
-            # 对应 QSettings 键，切断下次 _switch_report_condition_context
-            # 的复活路径。
-            edit.set_numeric_value(getattr(conditions, field))
+            value = getattr(conditions, field)
+            if value is None and not replace_missing:
+                continue
+            edit.set_numeric_value(value)
         self._save_current_report_conditions()
 
     def _apply_detected_short_imax(self, result: ExtractResult | None) -> None:
@@ -5242,11 +5258,13 @@ class MainWindow(QMainWindow):
             mode = parse_test_mode(self.cfg.test_mode.mode)
             if mode == TestMode.DPT:
                 self._merge_recognized_report_conditions(
-                    infer_dpt_report_conditions(path)
+                    infer_dpt_report_conditions(path),
+                    replace_missing=True,
                 )
             elif mode == TestMode.SHORT_CIRCUIT:
                 self._merge_recognized_report_conditions(
-                    infer_short_report_conditions(path)
+                    infer_short_report_conditions(path),
+                    replace_missing=True,
                 )
         self._slope_ranges = self._load_slope_ranges()
         self.cfg.slope_ranges = dict(self._slope_ranges)
