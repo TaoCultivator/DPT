@@ -42,4 +42,6 @@ outputs/
 .pytest_*_tmp/
 .pytest_out_*.txt
 *.bak_*
+*.bak-*
+.probe*
 .reg_backup/

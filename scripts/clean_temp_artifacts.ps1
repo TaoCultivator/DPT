@@ -46,7 +46,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$Targets = @('.tmp')
+$Targets = @('.tmp', '.pytest_tmp', '.tmp_pytest_scope')
 if ($IncludeCodexTmp) { $Targets += '.codex_tmp' }
 
 Write-Host "=== DPT 临时产物清理 ===" -ForegroundColor Cyan
@@ -167,28 +167,53 @@ foreach ($item in $allPlan) {
                 return
             }
 
-            # 护栏 2：目录内若含 .git，视为仓库副本，不递归删除
+            # 护栏 2：目录或子目录内若含 .git（独立仓库副本或未登记 worktree），先检查 dirty 状态并跳过
             if ($entry.PSIsContainer) {
-                if (Test-Path -LiteralPath (Join-Path $fullPath '.git')) {
-                    Write-Host ("  ⚠ 跳过含 .git 的目录：{0}" -f $entry.Name) -ForegroundColor Yellow
+                $gitMarkers = @()
+                $selfGit = Join-Path $fullPath '.git'
+                if (Test-Path -LiteralPath $selfGit) {
+                    $gitMarkers += $fullPath
+                }
+                $nestedGit = @(Get-ChildItem -LiteralPath $fullPath -Recurse -Force -Filter '.git' -ErrorAction SilentlyContinue)
+                foreach ($ng in $nestedGit) {
+                    $gitMarkers += $ng.Parent.FullName
+                }
+                if ($gitMarkers.Count -gt 0) {
+                    foreach ($gm in ($gitMarkers | Select-Object -Unique)) {
+                        $dirtyCheck = & git -C $gm status --porcelain 2>$null
+                        $dirtyCount = if ($LASTEXITCODE -eq 0 -and $dirtyCheck) { @($dirtyCheck).Count } else { 0 }
+                        Write-Host ("  ⚠ 跳过含 .git 的目录：{0} -> {1}（dirty={2}）" -f $entry.Name, $gm, $dirtyCount) -ForegroundColor Yellow
+                    }
                     return
                 }
-                # 护栏 3：仅当目标目录【自身】含 .git（文件或目录）时才做未提交改动检查。
-                # 修正原因：旧逻辑对任意子目录执行 `git -C $fullPath status --porcelain`，
-                # git 会向上级目录查找并命中父仓库的 .git，把父仓库的全部改动（曾达 173 处）
-                # 误判成该子目录的未提交改动，导致所有子目录被跳过、清理形同虚设。
-                # 现在：自身没有 .git 就不是独立仓库/worktree，跳过检查直接删除。
-                if (Test-Path -LiteralPath (Join-Path $fullPath '.git')) {
-                    $dirtyCheck = & git -C $fullPath status --porcelain 2>$null
-                    if ($LASTEXITCODE -eq 0 -and $dirtyCheck) {
-                        Write-Host ("  ⚠ 跳过有未提交改动的 git 目录：{0}（{1} 处改动）" -f $entry.Name, ($dirtyCheck | Measure-Object).Count) -ForegroundColor Yellow
-                        return
+
+                # 护栏 4：重解析点（Junction / SymbolicLink）防穿透拆解
+                # 若子目录树内挂载了指向主仓（如 示例文件）或外部缓存的 Junction，
+                # 必须先以非递归方式（Directory::Delete($path, $false)）仅摘除链接自身，严禁穿透删除目标实体！
+                if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                    [System.IO.Directory]::Delete($fullPath, $false)
+                    Write-Host ("  🔗 已安全解绑顶层重解析点：{0}" -f $entry.Name) -ForegroundColor Cyan
+                    return
+                }
+                $nestedReparse = @(Get-ChildItem -LiteralPath $fullPath -Recurse -Force -ErrorAction SilentlyContinue | Where-Object {
+                    $_.Attributes -band [IO.FileAttributes]::ReparsePoint
+                })
+                foreach ($rp in $nestedReparse) {
+                    if ($rp.PSIsContainer) {
+                        [System.IO.Directory]::Delete($rp.FullName, $false)
+                    } else {
+                        [System.IO.File]::Delete($rp.FullName)
                     }
+                    Write-Host ("  🔗 已安全解绑内嵌重解析点：{0}" -f $rp.FullName.Replace($Root + '\', '')) -ForegroundColor Cyan
                 }
             }
 
             try {
-                Remove-Item -LiteralPath $fullPath -Recurse -Force -ErrorAction Stop
+                if ($entry.PSIsContainer) {
+                    [System.IO.Directory]::Delete($fullPath, $true)
+                } else {
+                    [System.IO.File]::Delete($fullPath)
+                }
             }
             catch {
                 Write-Host ("  删除失败 {0}：{1}" -f $entry.Name, $_.Exception.Message) -ForegroundColor Red
