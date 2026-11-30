@@ -602,6 +602,11 @@ class TssParser:
                     active_remote_session = True
 
             waveform_total = len(wfm_members)
+            if waveform_total > 0:
+                from dpt_extractor.utils.app_paths import configure_numba_cache_dir
+
+                configure_numba_cache_dir()
+                import tm_data_types as _tm_warmup  # noqa: F401
             if progress_callback is not None:
                 progress_callback(0, waveform_total, "读取波形通道")
 

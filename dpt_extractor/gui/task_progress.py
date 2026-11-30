@@ -46,20 +46,20 @@ def _default_report_stage_budgets_ms(
 ) -> dict[str, float]:
     """Return a conservative first-run model until local history is available."""
 
-    size_ratio = max(0.35, min(4.0, context.report_size_bytes / 5_000_000.0))
+    size_ratio = max(0.20, min(4.0, context.report_size_bytes / 5_000_000.0))
     size_scale = math.sqrt(size_ratio)
     image_scale = max(0.25, context.image_count / 19.0)
     result_scale = max(1.0, float(context.result_count))
     cold_scale = 1.15 if context.first_in_session else 1.0
     return {
-        "copy-template": 450.0 if not context.existing_report else 1.0,
-        "prepare": 900.0 * result_scale,
-        "capture": 4_800.0 * image_scale,
-        "open-workbook": 5_000.0 * size_scale * cold_scale,
-        "write-data": 500.0 * result_scale,
-        "write-images": 8_000.0 * size_scale * image_scale,
-        "finalize-workbook": 10_500.0 * size_scale * cold_scale,
-        "save-workbook": 1_000.0 * size_scale,
+        "copy-template": 250.0 if not context.existing_report else 1.0,
+        "prepare": 450.0 * result_scale,
+        "capture": 9_500.0 * image_scale,
+        "open-workbook": 3_200.0 * size_scale * cold_scale,
+        "write-data": 300.0 * result_scale,
+        "write-images": 6_500.0 * size_scale * image_scale,
+        "finalize-workbook": 4_500.0 * size_scale * cold_scale,
+        "save-workbook": 1_200.0 * size_scale,
     }
 
 
@@ -101,10 +101,23 @@ class ReportTimingHistory:
         if not self._samples:
             return defaults
 
-        ranked = sorted(
-            self._samples,
-            key=lambda sample: self._distance(context, sample),
-        )[: self._MAX_NEIGHBORS]
+        scored = sorted(
+            (
+                (self._distance(context, sample), sample)
+                for sample in self._samples
+            ),
+            key=lambda item: item[0],
+        )
+        # Never mix normal MB-scale reports with 400MB stress-test outliers when
+        # closer comparable neighbors already exist.
+        close_neighbors = [
+            sample for dist, sample in scored if dist <= 3.5
+        ][: self._MAX_NEIGHBORS]
+        ranked = (
+            close_neighbors
+            if close_neighbors
+            else [sample for _dist, sample in scored[: self._MAX_NEIGHBORS]]
+        )
         estimates = dict(defaults)
         for stage, fallback in defaults.items():
             candidates: list[float] = []
@@ -200,7 +213,7 @@ class ReportTimingHistory:
         other = sample["context"]
         assert isinstance(other, dict)
         size_ratio = max(
-            0.25,
+            0.04,
             min(
                 4.0,
                 max(1, context.report_size_bytes)
@@ -300,12 +313,17 @@ class ReportStageBudgetEstimator:
             return None
         elapsed_ms = self._current_elapsed_ms(float(self._clock()))
         predicted_ms = self._current_predicted_total_ms(elapsed_ms)
-        timed_fraction = elapsed_ms / max(1.0, predicted_ms)
-        fraction = max(self._observed_fraction, timed_fraction)
-        if self._observed_fraction < 1.0:
-            fraction = min(fraction, 0.95)
-        else:
+        timed_fraction = min(0.95, elapsed_ms / max(1.0, predicted_ms))
+        if self._observed_fraction >= 1.0:
             fraction = 1.0
+        elif self._observed_fraction > 0.0:
+            # When homogeneous units (screenshots / embedded images) are
+            # actively reporting progress, anchor to the real unit ratio and
+            # only interpolate within the current unit's slice so progress
+            # never stalls at 95% on the penultimate items.
+            fraction = min(0.99, max(self._observed_fraction, timed_fraction))
+        else:
+            fraction = min(0.95, timed_fraction)
         start, end = window
         return max(0.0, min(0.999, start + (end - start) * fraction))
 
@@ -468,10 +486,25 @@ class UnitRateEstimator:
         if typical <= 0.0:
             return None
 
+        # If the very first unit in a 3+ sample window absorbed one-time cold
+        # initialization (e.g. first WFM reader import), evaluate the steady
+        # tail when the full window fails the spread ratio check.
         smallest = min(samples)
         largest = max(samples)
         if smallest <= 0.0 or largest / smallest >= self._MAX_SPREAD_RATIO:
-            return None
+            if len(samples) >= 3 and samples[0] == largest:
+                tail = samples[1:]
+                tail_small = min(tail)
+                tail_large = max(tail)
+                if tail_small > 0.0 and tail_large / tail_small < self._MAX_SPREAD_RATIO:
+                    samples = tail
+                    typical = float(median(samples))
+                    smallest = tail_small
+                    largest = tail_large
+                else:
+                    return None
+            else:
+                return None
 
         sample_mad = float(median(abs(value - typical) for value in samples))
         if sample_mad / typical > self._MAX_RELATIVE_MAD:

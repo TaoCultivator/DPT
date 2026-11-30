@@ -1156,6 +1156,7 @@ class ReportProgressPanel(QFrame):
             ("截图完成，准备写入 Excel", "准备写入 Excel"),
             ("正在打开并写入 Excel", "写入 Excel"),
             ("正在写入 Excel", "写入 Excel"),
+            ("复制模板", "复制模板"),
             ("写入完成 100%", "完成"),
             ("写入失败", "失败"),
         )
@@ -1306,12 +1307,18 @@ def _select_ambiguous_bridge_dpt_profile(
     *,
     ignore_path_bridge_hint: bool = False,
     prefer_labels: bool = False,
+    progress_callback: Callable[[int, int], None] | None = None,
 ) -> _AutoProfileCandidate | None:
     if not ignore_path_bridge_hint and has_bridge_hint_from_path(path):
         return None
     candidates: list[_AutoProfileCandidate] = []
-    bridges = [guessed.bridge, "lower" if guessed.bridge == "upper" else "upper"]
-    for bridge in dict.fromkeys(bridges):
+    bridges = list(
+        dict.fromkeys(
+            [guessed.bridge, "lower" if guessed.bridge == "upper" else "upper"]
+        )
+    )
+    total_bridges = max(1, len(bridges))
+    for idx, bridge in enumerate(bridges, start=1):
         candidate = _auto_dpt_profile_candidate(
             bundle,
             cfg,
@@ -1321,6 +1328,8 @@ def _select_ambiguous_bridge_dpt_profile(
         )
         if candidate is not None:
             candidates.append(candidate)
+        if progress_callback is not None:
+            progress_callback(idx, total_bridges)
     if not candidates:
         return None
     return max(candidates, key=lambda item: item.score)
@@ -1452,6 +1461,20 @@ def _compute_waveform_load_outcome(
             result = None
             short_circuit_not_ready = False
         elif mode == TestMode.DPT and custom_mapping is None:
+            extract_span = LOAD_PROGRESS_EXTRACT_DONE - LOAD_PROGRESS_MAPPING_DONE
+
+            def _emit_candidate_progress(done_idx: int, total_idx: int) -> None:
+                step_val = LOAD_PROGRESS_MAPPING_DONE + int(
+                    round(extract_span * 0.8 * done_idx / max(1, total_idx))
+                )
+                emit_progress(
+                    min(step_val, LOAD_PROGRESS_EXTRACT_DONE),
+                    "执行参数计算...",
+                    eta_phase="load-extract-candidates",
+                    eta_completed=done_idx,
+                    eta_total=total_idx,
+                )
+
             selected = _select_ambiguous_bridge_dpt_profile(
                 profile_hint_path,
                 bundle,
@@ -1462,6 +1485,7 @@ def _compute_waveform_load_outcome(
                     and scope_bridge_hint is None
                 ),
                 prefer_labels=bundle.meta.source_kind == "scope",
+                progress_callback=_emit_candidate_progress,
             )
             if selected is not None:
                 profile = selected.profile
@@ -1470,6 +1494,10 @@ def _compute_waveform_load_outcome(
                 result = selected.result
                 guessed = make_profile(guessed.phase, profile.bridge)
             else:
+                emit_progress(
+                    LOAD_PROGRESS_MAPPING_DONE + int(round(extract_span * 0.5)),
+                    "执行参数计算...",
+                )
                 result = run_extraction(bundle, profile, cfg)
             short_circuit_not_ready = False
         else:
@@ -5291,17 +5319,53 @@ class MainWindow(QMainWindow):
         if background:
             self._start_background_load(path)
             return
+        self._begin_task_progress(
+            "数据导入",
+            TASK_PROGRESS_TOTAL,
+            "准备读取原始数据...",
+        )
+        self.report_progress.repaint()
+
+        def _sync_load_progress(
+            value: int,
+            total: int,
+            label: str,
+            eta_phase: str = "",
+            eta_completed: int = 0,
+            eta_total: int = 0,
+        ) -> None:
+            self._set_task_progress(
+                value,
+                total,
+                label,
+                stage="数据导入",
+                eta_phase=eta_phase or None,
+                eta_completed=eta_completed,
+                eta_total=eta_total,
+            )
+            self.report_progress.repaint()
+
         try:
             outcome = _compute_waveform_load_outcome(
                 path,
                 self._load_cfg_for_new_file(),
+                progress_callback=_sync_load_progress,
                 fallback_profile=make_profile(
                     str(self.combo_phase.currentData() or self.profile.phase),
                     str(self.combo_bridge.currentData() or self.profile.bridge),
                 ),
             )
+            self._set_task_progress_busy(
+                "正在刷新界面并绘制波形...",
+                stage="数据导入",
+            )
+            self.report_progress.repaint()
             self._apply_loaded_waveform(outcome)
+            self._finish_task_progress("导入完成 100%", ok=True, stage="数据导入")
+            self.report_progress.repaint()
         except Exception as e:
+            self._finish_task_progress("导入失败", ok=False, stage="数据导入")
+            self.report_progress.repaint()
             if raise_on_error:
                 raise
             self._alert("critical", "加载失败", str(e))
@@ -13997,18 +14061,22 @@ class MainWindow(QMainWindow):
             )
             return
         if label == "插入报告图片":
-            ratio = max(0.0, min(float(value) / total, 1.0))
+            done_i = max(0, min(int(value), total))
+            ratio = max(0.0, min(float(done_i) / total, 1.0))
             span = REPORT_PROGRESS_WRITE_IMAGES_DONE - REPORT_PROGRESS_WRITE_DATA_DONE
             progress_value = REPORT_PROGRESS_WRITE_DATA_DONE + int(round(span * ratio))
+            detail_label = (
+                f"插入图片 {done_i}/{total}" if total > 0 else label
+            )
             self._set_report_progress(
                 min(progress_value, REPORT_PROGRESS_WRITE_IMAGES_DONE),
                 REPORT_PROGRESS_TOTAL,
-                label,
+                detail_label,
                 eta_phase="report-write-images",
-                eta_completed=max(0, int(value)),
+                eta_completed=done_i,
                 eta_total=total,
                 timing_stage="write-images",
-                timing_completed=max(0, int(value)),
+                timing_completed=done_i,
                 timing_total=total,
             )
             return
@@ -14018,6 +14086,9 @@ class MainWindow(QMainWindow):
             "写入报告数据": REPORT_PROGRESS_WRITE_DATA_DONE,
         }
         progress_value = checkpoint_values.get(label, self.report_progress.value())
+        expected_images = (
+            len(self._report_image_params()) if label == "写入报告数据" else 0
+        )
         self._set_report_progress(
             min(progress_value, REPORT_PROGRESS_WRITE_DATA_DONE),
             REPORT_PROGRESS_TOTAL,
@@ -14031,6 +14102,8 @@ class MainWindow(QMainWindow):
                 if label == "写入报告数据"
                 else None
             ),
+            timing_completed=0,
+            timing_total=expected_images,
         )
 
     def _on_report_write_finished(
